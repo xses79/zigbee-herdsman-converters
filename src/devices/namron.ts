@@ -9,7 +9,7 @@ import * as namron from "../lib/namron";
 import * as reporting from "../lib/reporting";
 import * as store from "../lib/store";
 import * as tuya from "../lib/tuya";
-import type {DefinitionWithExtend, Fz, KeyValue, Tz} from "../lib/types";
+import type {DefinitionWithExtend, Fz, KeyValue, ModernExtend, OnEvent, Tz, Zh} from "../lib/types";
 import * as utils from "../lib/utils";
 
 const ea = exposes.access;
@@ -521,10 +521,25 @@ const tzLocalSimplifyDimmer4512791 = {
     } satisfies Tz.Converter,
 };
 // End Simplify Dimmer (4512791)
-// ─── Namron Zigbee Edge Thermostat (4566702/4566703/4512783/4512784) ──────────
-// Clock (0x800b): Unix time (seconds since 1970) in *local* time. HZC's own app for the T11_ZG
-// writes Unix time; seconds since 2000 are acknowledged but ignored (a 1996 date). With auto time
-// sync on, the display shows the value as-is, with no time zone of its own. Confirmed on a 4512783.
+const edgeSensorModeLookup: KeyValue = {air: 0, floor: 1, both: 2, air2: 3, both2: 4, floor_percent: 5, regulator: 6};
+const edgeWeekProgramLookup: KeyValue = {mon_fri_sat_sun: 0, mon_sat_sun: 1, no_time_off: 2, time_off: 3};
+const edgeScreenOnTimeLookup: KeyValue = {always_on: 0, "10s": 1, "60s": 2, "30s": 3};
+const edgeFaultNames: Record<number, string> = {
+    1: "zigbee_error",
+    2: "bluetooth_error",
+    3: "internal_sensor_error",
+    4: "floor_sensor_error",
+    5: "external_sensor_error",
+    6: "overheat_error",
+    7: "overload_error",
+};
+
+interface NamronEdgeThermostat {
+    attributes: never;
+    commands: {setProgram: {runMode: number}; setEco: {ecoMode: number}};
+    commandResponses: never;
+}
+
 function edgeLocalTime(): number {
     const now = new Date();
     return Math.round(now.getTime() / 1000 - now.getTimezoneOffset() * 60);
@@ -532,62 +547,29 @@ function edgeLocalTime(): number {
 
 function edgeDateDecode(value: number): string | null {
     if (!value) return null;
-    try {
-        const s = String(value).padStart(6, "0");
-        return `20${s.slice(0, 2)}-${s.slice(2, 4)}-${s.slice(4, 6)}`;
-    } catch (_) {
-        return null;
-    }
+    return new Date(value * 86400000).toISOString().slice(0, 10);
 }
 
 function edgeDateEncode(value: string): number {
-    const match = String(value).match(/^20(\d{2})-(\d{2})-(\d{2})$/);
-    if (!match) throw new Error(`Invalid date: ${value}. Use YYYY-MM-DD format, e.g. 2026-06-05.`);
-    return Number(match[1] + match[2] + match[3]);
+    const [year, month, day] = String(value).split("-").map(Number);
+    const days = Date.UTC(year, month - 1, day) / 86400000;
+    if (String(value).length !== 10 || !Number.isInteger(days) || edgeDateDecode(days) !== value) {
+        throw new Error(`Invalid date: ${value}. Use YYYY-MM-DD format, e.g. 2026-06-05.`);
+    }
+    return days;
 }
 
-function deriveEdgeThermostatMode(frost: string, vacationMode: string, sensorMode: string, progOpMode: string, countdownSet: number): string {
+function edgeThermostatMode(frost: unknown, vacationMode: unknown, sensorMode: unknown, programmingMode: unknown, boostTimeSet: number): string {
     if (frost === "ON") return "frost";
     if (vacationMode === "ON") return "holiday";
     if (sensorMode === "regulator") return "regulator";
-    if (countdownSet > 0) return "countdown";
-    if (progOpMode === "schedule") return "schedule";
-    if (progOpMode === "eco") return "eco";
+    if (boostTimeSet > 0) return "boost";
+    if (programmingMode === "schedule") return "schedule";
+    if (programmingMode === "eco") return "eco";
     return "manual";
 }
 
-const edgeSensorModeLookup: KeyValue = {
-    "0": "air",
-    "1": "floor",
-    "2": "air_floor",
-    "3": "external",
-    "4": "external_floor",
-    "5": "floor_percent",
-    "6": "regulator",
-};
-const edgeSensorModeValueLookup: KeyValue = {
-    air: 0,
-    floor: 1,
-    air_floor: 2,
-    external: 3,
-    external_floor: 4,
-    floor_percent: 5,
-    regulator: 6,
-};
-const edgeOnOffLookup: KeyValue = {OFF: 0, ON: 1};
-const edgeOnOffReverseLookup: KeyValue = {"0": "OFF", "1": "ON"};
-// id 2/3 confirmed against real hardware (Namron's own Homey driver agrees).
-const edgeScreenOnTimeLookup: KeyValue = {"0": "always_on", "1": "10s", "2": "30s", "3": "60s"};
-const edgeScreenOnTimeValueLookup: KeyValue = {always_on: 0, "10s": 1, "30s": 2, "60s": 3};
-
-// Minimal command-only custom cluster registration, needed so entity.command()
-// can send the device's two custom commands (setEco 0x08, setProgram 0x07).
-// Deliberately registers NO attributes - a full attribute registration on
-// this cluster was confirmed to break the device's cluster-name dispatch
-// entirely (see the module-level comment above); a commands-only
-// registration carries none of that risk and was confirmed safe on real
-// hardware.
-function edgeThermostatCommands() {
+function edgeThermostatCommands(): ModernExtend {
     return m.deviceAddCustomCluster("hvacThermostat", {
         ID: Zcl.Clusters.hvacThermostat.ID,
         name: "hvacThermostat",
@@ -600,39 +582,24 @@ function edgeThermostatCommands() {
     });
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: endpoint type is complex generic
-async function safeReadEdge(endpoint: any, cluster: string, attrs: (string | number)[]): Promise<void> {
+async function safeReadEdge(endpoint: Zh.Endpoint | Zh.Group, cluster: string, attrs: (string | number)[]): Promise<void> {
     try {
-        await endpoint.read(cluster, attrs);
-    } catch (_) {}
+        await (endpoint as Zh.Endpoint).read(cluster, attrs as never);
+    } catch {}
 }
-// biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-async function writeEdgeHvac(entity: any, attr: number, value: number, type: number): Promise<void> {
-    // Confirmed via testing: this firmware rejects several of these writes
-    // with NOT_AUTHORIZED unless a default response is requested, so unlike
-    // most modern converters we do NOT pass disableDefaultResponse: true here.
-    await entity.write("hvacThermostat", {[attr]: {value, type}}, {disableDefaultResponse: false});
+
+async function writeEdgeHvac(entity: Zh.Endpoint | Zh.Group, attr: number, value: number, type: number): Promise<void> {
+    await entity.write("hvacThermostat", {[attr]: {value, type}});
 }
-// biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-async function readThenWriteEdgeHvac(entity: any, attr: number, value: number, type: number): Promise<void> {
-    // Some attributes (frost, window_open_check, vacation_mode, the time-sync
-    // value) were confirmed to need a prior read in the same session before
-    // a write is accepted - a known quirk of this HZC-platform firmware.
-    try {
-        await entity.read("hvacThermostat", [attr]);
-    } catch (_) {}
+
+async function readThenWriteEdgeHvac(entity: Zh.Endpoint | Zh.Group, attr: number, value: number, type: number): Promise<void> {
+    await safeReadEdge(entity, "hvacThermostat", [attr]);
     await writeEdgeHvac(entity, attr, value, type);
 }
-// biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-async function writeThenReadEdgeHvac(entity: any, attr: number, value: number, type: number, readAttrs: number[]): Promise<void> {
-    // The device has a separate MCU driving the LCD. Attributes that change
-    // what's drawn on screen are confirmed-then-read-back after a short delay
-    // so the reported state matches what the screen actually settles on.
-    await readThenWriteEdgeHvac(entity, attr, value, type);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    try {
-        await entity.read("hvacThermostat", readAttrs);
-    } catch (_) {}
+
+async function syncEdgeClock(entity: Zh.Endpoint): Promise<void> {
+    await readThenWriteEdgeHvac(entity, 0x800b, edgeLocalTime(), Zcl.DataType.UINT32);
+    await readThenWriteEdgeHvac(entity, 0x800a, 0, Zcl.DataType.BOOLEAN);
 }
 
 const fzEdge = {
@@ -647,86 +614,34 @@ const fzEdge = {
         },
     } satisfies Fz.Converter<"genBasic", undefined, ["attributeReport", "readResponse"]>,
 
-    edge_custom: {
+    edge: {
         cluster: "hvacThermostat",
         type: ["attributeReport", "readResponse"] as const,
         convert: (model, msg, publish, options, meta): KeyValue => {
+            const data = msg.data as KeyValue;
             const result: KeyValue = {};
-            for (const [key, value] of Object.entries(msg.data)) {
+            for (const [key, value] of Object.entries(data)) {
                 switch (Number(key)) {
-                    case 0x8000:
-                        result["window_open_check"] = edgeOnOffReverseLookup[String(value as number)] ?? String(value);
-                        break;
                     case 0x8001:
-                        result["frost"] = edgeOnOffReverseLookup[String(value as number)] ?? String(value);
-                        break;
-                    case 0x8002:
-                        result["window_state"] = value ? "open" : "closed";
-                        break;
-                    case 0x8004:
-                        result["sensor_mode"] = edgeSensorModeLookup[String(value as number)] ?? String(value);
-                        break;
-                    case 0x8005:
-                        result["panel_brightness"] = value;
+                        result["frost"] = value === 1 ? "ON" : "OFF";
                         break;
                     case 0x8006: {
-                        // biome-ignore lint/suspicious/noExplicitAny: bitmap value from zigbee-herdsman
-                        const bits = typeof (value as any)?.getBits === "function" ? (value as any).getBits() : [];
-                        result["fault"] = bits.length ? bits.join(",") : "none";
+                        const faults: string[] = [];
+                        for (let bit = 0; bit < 8; bit++) {
+                            if ((value as number) & (1 << bit)) faults.push(edgeFaultNames[bit] ?? `er${bit}`);
+                        }
+                        result["fault"] = faults.length ? faults.join(",") : "none";
                         break;
                     }
-                    case 0x8007:
-                        result["regulator_cycle"] = value;
-                        break;
                     case 0x800a:
-                        result["auto_time_sync_pending"] = edgeOnOffReverseLookup[String(value as number)] ?? String(value);
                         if (value === 1) {
-                            writeEdgeHvac(msg.endpoint, 0x800b, edgeLocalTime(), Zcl.DataType.UINT32)
-                                .then(() => writeEdgeHvac(msg.endpoint, 0x800a, 0, Zcl.DataType.BOOLEAN))
+                            syncEdgeClock(msg.endpoint)
                                 .then(() => msg.endpoint.read("hvacThermostat", [0x800b]))
                                 .catch(() => {});
                         }
                         break;
                     case 0x800b:
-                        try {
-                            // local wall-clock time stored as Unix seconds, so format it without a time zone
-                            result["clock_last_synced"] = new Date((value as number) * 1000).toISOString().replace("T", " ").slice(0, 19);
-                        } catch (_) {
-                            result["clock_last_synced"] = String(value);
-                        }
-                        break;
-                    case 0x800c:
-                        result["min_heat_setpoint_limit_f"] = (value as number) / 100;
-                        break;
-                    case 0x800d:
-                        result["max_heat_setpoint_limit_f"] = (value as number) / 100;
-                        break;
-                    case 0x800e:
-                        result["min_cool_setpoint_limit_f"] = (value as number) / 100;
-                        break;
-                    case 0x800f:
-                        result["max_cool_setpoint_limit_f"] = (value as number) / 100;
-                        break;
-                    case 0x8010:
-                        result["occupied_cooling_setpoint_f"] = (value as number) / 100;
-                        break;
-                    case 0x8011:
-                        result["occupied_heating_setpoint_f"] = (value as number) / 100;
-                        break;
-                    case 0x8012:
-                        result["local_temperature_f"] = (value as number) / 100;
-                        break;
-                    case 0x8013:
-                        result["holiday_temp_set"] = (value as number) / 100;
-                        break;
-                    case 0x801b:
-                        result["holiday_temp_set_f"] = (value as number) / 100;
-                        break;
-                    case 0x801d:
-                        result["regulator_percentage"] = value;
-                        break;
-                    case 0x801f:
-                        result["vacation_mode"] = edgeOnOffReverseLookup[String(value as number)] ?? String(value);
+                        result["clock_last_synced"] = new Date((value as number) * 1000).toISOString().replace("T", " ").slice(0, 19);
                         break;
                     case 0x8020:
                         result["vacation_start"] = edgeDateDecode(value as number);
@@ -734,40 +649,25 @@ const fzEdge = {
                     case 0x8021:
                         result["vacation_end"] = edgeDateDecode(value as number);
                         break;
-                    case 0x8022:
-                        result["auto_time"] = edgeOnOffReverseLookup[String(value as number)] ?? String(value);
-                        break;
-                    case 0x8023:
-                        // 5-minute steps (0-24 -> 0-120 min), confirmed against real hardware.
-                        result["countdown_set"] = (value as number) * 5;
-                        break;
-                    case 0x8024:
-                        result["countdown_left"] = value;
-                        break;
-                    case 0x8025:
-                        result["max_heat_temp"] = (value as number) / 10;
-                        break;
-                    case 0x8026:
-                        result["max_heat_temp_f"] = (value as number) / 10;
-                        break;
-                    case 0x8027:
-                        result["min_cool_temp"] = (value as number) / 10;
-                        break;
-                    case 0x8028:
-                        result["min_cool_temp_f"] = (value as number) / 10;
-                        break;
-                    case 0x8029:
-                        result["screen_on_time"] = edgeScreenOnTimeLookup[String(value as number)] ?? String(value);
-                        break;
                 }
             }
-            const merged = Object.assign({}, meta?.state ?? {}, result) as KeyValue;
-            result["thermostat_mode"] = deriveEdgeThermostatMode(
-                merged["frost"] as string,
-                merged["vacation_mode"] as string,
-                merged["sensor_mode"] as string,
-                merged["programming_operation_mode"] as string,
-                (merged["countdown_set"] as number) ?? 0,
+            const merged: KeyValue = {...(meta.state ?? {}), ...result};
+            if (data[0x801f] !== undefined) merged["vacation_mode"] = data[0x801f] === 1 ? "ON" : "OFF";
+            if (data[0x8004] !== undefined) {
+                merged["sensor_mode"] =
+                    Object.keys(edgeSensorModeLookup).find((name) => edgeSensorModeLookup[name] === data[0x8004]) ?? merged["sensor_mode"];
+            }
+            if (data[0x8023] !== undefined) merged["boost_time_set"] = data[0x8023];
+            if (data["programingOperMode"] !== undefined) {
+                const mode = data["programingOperMode"] as number;
+                merged["programming_operation_mode"] = mode & 0x04 ? "eco" : mode & 0x01 ? "schedule" : "setpoint";
+            }
+            result["thermostat_mode"] = edgeThermostatMode(
+                merged["frost"],
+                merged["vacation_mode"],
+                merged["sensor_mode"],
+                merged["programming_operation_mode"],
+                (merged["boost_time_set"] as number) ?? 0,
             );
             return result;
         },
@@ -775,70 +675,104 @@ const fzEdge = {
 };
 
 const tzEdge = {
-    // Setting the mode uses the device's own custom commands (0x07/0x08)
-    // rather than writing the programingOperMode bitmap directly - writing 0
-    // to return to manual ("setpoint") mode was confirmed to be silently
-    // ignored by this firmware. Sent via entity.command() using the
-    // commands-only custom cluster registration below (edgeThermostatCommands).
-    programming_operation_mode: {
-        key: ["programming_operation_mode"],
-        convertSet: async (entity, key, value) => {
-            const clearVacationMode = async () => {
-                try {
-                    await readThenWriteEdgeHvac(entity, 0x801f, 0, Zcl.DataType.BOOLEAN);
-                } catch (_) {
-                    /* non-fatal courtesy side-effect */
-                }
-            };
-            if (value === "eco") {
-                await clearVacationMode();
-                // biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-                await (entity as any).command("hvacThermostat", "setEco", {ecoMode: true}, {disableDefaultResponse: false});
-            } else {
-                // biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-                await (entity as any).command("hvacThermostat", "setEco", {ecoMode: false}, {disableDefaultResponse: false});
-                await clearVacationMode();
-                // biome-ignore lint/suspicious/noExplicitAny: entity type is complex generic
-                await (entity as any).command("hvacThermostat", "setProgram", {runMode: value === "schedule"}, {disableDefaultResponse: false});
-            }
-            return {state: {programming_operation_mode: value}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", ["programingOperMode"]);
-        },
-    } satisfies Tz.Converter,
-
-    system_mode: {
-        key: ["system_mode"],
-        convertSet: (entity, key, value, meta) => {
-            if (value === "cool" && (meta.state as KeyValue)?.["sensor_mode"] === "regulator") {
-                throw new Error("Cannot switch to cooling while in regulator mode");
-            }
-            return tz.thermostat_system_mode.convertSet(entity, key, value, meta);
-        },
-        convertGet: async (entity, key, meta) => tz.thermostat_system_mode.convertGet(entity, key, meta),
-    } satisfies Tz.Converter,
-
-    sensor_mode: {
-        key: ["sensor_mode"],
+    thermostat_mode: {
+        key: ["thermostat_mode", "thermostat_mode_extra"],
         convertSet: async (entity, key, value, meta) => {
-            const raw = edgeSensorModeValueLookup[value as string];
-            if (raw === undefined) throw new Error(`Invalid sensor_mode: ${value}`);
-            if (value === "regulator" && (meta.state as KeyValue)?.["system_mode"] === "cool") {
-                throw new Error("Cannot switch to regulator mode while in cooling mode");
+            const state: KeyValue = {};
+            const wasRegulator = meta.state?.["sensor_mode"] === "regulator";
+            const resetProgrammingMode = async () => {
+                await safeReadEdge(entity, "hvacThermostat", ["programingOperMode"]);
+                await tz.thermostat_programming_operation_mode.convertSet?.(entity, "programming_operation_mode", "setpoint", meta);
+            };
+            switch (value) {
+                case "manual":
+                case "schedule":
+                case "eco":
+                    await readThenWriteEdgeHvac(entity, 0x8001, 0, Zcl.DataType.BOOLEAN);
+                    await readThenWriteEdgeHvac(entity, 0x801f, 0, Zcl.DataType.BOOLEAN);
+                    await safeReadEdge(entity, "hvacThermostat", ["programingOperMode"]);
+                    if (value === "eco") {
+                        await entity.command<"hvacThermostat", "setEco", NamronEdgeThermostat>(
+                            "hvacThermostat",
+                            "setEco",
+                            {ecoMode: 1},
+                            {disableDefaultResponse: false},
+                        );
+                    } else {
+                        await entity.command<"hvacThermostat", "setEco", NamronEdgeThermostat>(
+                            "hvacThermostat",
+                            "setEco",
+                            {ecoMode: 0},
+                            {disableDefaultResponse: false},
+                        );
+                        await entity.command<"hvacThermostat", "setProgram", NamronEdgeThermostat>(
+                            "hvacThermostat",
+                            "setProgram",
+                            {runMode: value === "schedule" ? 1 : 0},
+                            {disableDefaultResponse: false},
+                        );
+                    }
+                    if (wasRegulator) {
+                        await readThenWriteEdgeHvac(entity, 0x8004, edgeSensorModeLookup["floor"] as number, Zcl.DataType.ENUM8);
+                        state["sensor_mode"] = "floor";
+                    }
+                    state["frost"] = "OFF";
+                    state["vacation_mode"] = "OFF";
+                    state["programming_operation_mode"] = value === "manual" ? "setpoint" : value;
+                    state["boost_time_set"] = 0;
+                    break;
+                case "regulator":
+                    await readThenWriteEdgeHvac(entity, 0x8001, 0, Zcl.DataType.BOOLEAN);
+                    await readThenWriteEdgeHvac(entity, 0x801f, 0, Zcl.DataType.BOOLEAN);
+                    await readThenWriteEdgeHvac(entity, 0x8004, edgeSensorModeLookup["regulator"] as number, Zcl.DataType.ENUM8);
+                    await resetProgrammingMode();
+                    state["frost"] = "OFF";
+                    state["vacation_mode"] = "OFF";
+                    state["sensor_mode"] = "regulator";
+                    state["programming_operation_mode"] = "setpoint";
+                    state["boost_time_set"] = 0;
+                    break;
+                case "frost":
+                    await readThenWriteEdgeHvac(entity, 0x801f, 0, Zcl.DataType.BOOLEAN);
+                    await readThenWriteEdgeHvac(entity, 0x8001, 1, Zcl.DataType.BOOLEAN);
+                    await resetProgrammingMode();
+                    state["vacation_mode"] = "OFF";
+                    state["frost"] = "ON";
+                    state["programming_operation_mode"] = "setpoint";
+                    state["boost_time_set"] = 0;
+                    break;
+                case "holiday":
+                    await readThenWriteEdgeHvac(entity, 0x8001, 0, Zcl.DataType.BOOLEAN);
+                    await readThenWriteEdgeHvac(entity, 0x801f, 1, Zcl.DataType.BOOLEAN);
+                    await resetProgrammingMode();
+                    state["frost"] = "OFF";
+                    state["vacation_mode"] = "ON";
+                    state["programming_operation_mode"] = "setpoint";
+                    state["boost_time_set"] = 0;
+                    break;
+                default:
+                    throw new Error(`Invalid thermostat_mode: ${value}`);
             }
-            await writeThenReadEdgeHvac(entity, 0x8004, raw as number, Zcl.DataType.ENUM8, [0x8004, 0x801d, 0x8007]);
-            return {state: {sensor_mode: value}};
+            state["thermostat_mode"] = value;
+            state["thermostat_mode_extra"] = value;
+            await safeReadEdge(entity, "hvacThermostat", [0x8001, 0x8004, 0x801f, 0x8023, "programingOperMode", "systemMode"]);
+            return {state};
         },
         convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8004]);
+            await safeReadEdge(entity, "hvacThermostat", [0x8001, 0x8004, 0x801f, 0x8023]);
+            await safeReadEdge(entity, "hvacThermostat", ["programingOperMode"]);
         },
     } satisfies Tz.Converter,
 
     frost: {
         key: ["frost"],
         convertSet: async (entity, key, value) => {
-            await readThenWriteEdgeHvac(entity, 0x8001, value === "ON" ? 1 : 0, Zcl.DataType.BOOLEAN);
+            if (value === "ON") {
+                await writeEdgeHvac(entity, 0x801f, 0, Zcl.DataType.BOOLEAN);
+                await writeEdgeHvac(entity, 0x8001, 1, Zcl.DataType.BOOLEAN);
+            } else {
+                await writeEdgeHvac(entity, 0x8001, 0, Zcl.DataType.BOOLEAN);
+            }
             return {state: {frost: value}};
         },
         convertGet: async (entity) => {
@@ -846,37 +780,17 @@ const tzEdge = {
         },
     } satisfies Tz.Converter,
 
-    window_open_check: {
-        key: ["window_open_check"],
-        convertSet: async (entity, key, value) => {
-            const raw = edgeOnOffLookup[value as string];
-            if (raw === undefined) throw new Error(`Invalid window_open_check: ${value}`);
-            await readThenWriteEdgeHvac(entity, 0x8000, raw as number, Zcl.DataType.BOOLEAN);
-            return {state: {window_open_check: value}};
-        },
+    fault: {
+        key: ["fault"],
         convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8000]);
-        },
-    } satisfies Tz.Converter,
-
-    vacation_mode: {
-        key: ["vacation_mode"],
-        convertSet: async (entity, key, value) => {
-            const raw = edgeOnOffLookup[value as string];
-            if (raw === undefined) throw new Error(`Invalid vacation_mode: ${value}`);
-            await readThenWriteEdgeHvac(entity, 0x801f, raw as number, Zcl.DataType.BOOLEAN);
-            return {state: {vacation_mode: value}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x801f]);
+            await entity.read("hvacThermostat", [0x8006]);
         },
     } satisfies Tz.Converter,
 
     vacation_start: {
         key: ["vacation_start"],
         convertSet: async (entity, key, value) => {
-            const raw = edgeDateEncode(value as string);
-            await readThenWriteEdgeHvac(entity, 0x8020, raw, Zcl.DataType.UINT32);
+            await writeEdgeHvac(entity, 0x8020, edgeDateEncode(value as string), Zcl.DataType.UINT32);
             return {state: {vacation_start: value}};
         },
         convertGet: async (entity) => {
@@ -887,8 +801,7 @@ const tzEdge = {
     vacation_end: {
         key: ["vacation_end"],
         convertSet: async (entity, key, value) => {
-            const raw = edgeDateEncode(value as string);
-            await readThenWriteEdgeHvac(entity, 0x8021, raw, Zcl.DataType.UINT32);
+            await writeEdgeHvac(entity, 0x8021, edgeDateEncode(value as string), Zcl.DataType.UINT32);
             return {state: {vacation_end: value}};
         },
         convertGet: async (entity) => {
@@ -896,193 +809,88 @@ const tzEdge = {
         },
     } satisfies Tz.Converter,
 
-    auto_time: {
-        key: ["auto_time"],
-        convertSet: async (entity, key, value) => {
-            const raw = edgeOnOffLookup[value as string];
-            if (raw === undefined) throw new Error(`Invalid auto_time: ${value}`);
-            await readThenWriteEdgeHvac(entity, 0x8022, raw as number, Zcl.DataType.BOOLEAN);
-            return {state: {auto_time: value}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8022]);
-        },
-    } satisfies Tz.Converter,
-
     sync_time: {
         key: ["sync_time"],
         convertSet: async (entity) => {
-            await readThenWriteEdgeHvac(entity, 0x800b, edgeLocalTime(), Zcl.DataType.UINT32);
-            await readThenWriteEdgeHvac(entity, 0x800a, 0, Zcl.DataType.BOOLEAN);
-            try {
-                await entity.read("hvacThermostat", [0x800b]);
-            } catch (_) {}
+            await syncEdgeClock(entity as Zh.Endpoint);
+            await safeReadEdge(entity, "hvacThermostat", [0x800b]);
             return {state: {sync_time: "sync"}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x800a, 0x800b]);
-        },
-    } satisfies Tz.Converter,
-
-    countdown_set: {
-        key: ["countdown_set"],
-        convertSet: async (entity, key, value, meta) => {
-            const minutes = Number(value);
-            if (Number.isNaN(minutes) || minutes < 0 || minutes > 120 || minutes % 5 !== 0) {
-                throw new Error("countdown_set must be a multiple of 5, between 0 and 120 (minutes)");
-            }
-            if ((meta.state as KeyValue)?.["system_mode"] === "cool") {
-                throw new Error("Cannot set the countdown timer while in cooling mode");
-            }
-            await readThenWriteEdgeHvac(entity, 0x8023, minutes / 5, Zcl.DataType.ENUM8);
-            // This device doesn't respond to reads on countdownLeft (0x8024) -
-            // reset it here so a fresh countdown starts from a sane value
-            // instead of a stale/garbled figure.
-            return {state: {countdown_set: minutes, countdown_left: minutes}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8023, 0x8024]);
-        },
-    } satisfies Tz.Converter,
-
-    countdown_left: {
-        key: ["countdown_left"],
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8024]);
-        },
-    } satisfies Tz.Converter,
-
-    screen_on_time: {
-        key: ["screen_on_time"],
-        convertSet: async (entity, key, value) => {
-            const raw = edgeScreenOnTimeValueLookup[value as string];
-            if (raw === undefined) throw new Error(`Invalid screen_on_time: ${value}`);
-            await writeThenReadEdgeHvac(entity, 0x8029, raw as number, Zcl.DataType.ENUM8, [0x8029]);
-            return {state: {screen_on_time: value}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8029]);
-        },
-    } satisfies Tz.Converter,
-
-    panel_brightness: {
-        key: ["panel_brightness"],
-        convertSet: async (entity, key, value) => {
-            const num = Math.round(Number(value));
-            if (Number.isNaN(num) || num < 1 || num > 100) throw new Error("panel_brightness must be 1-100 (%)");
-            await writeThenReadEdgeHvac(entity, 0x8005, num, Zcl.DataType.UINT8, [0x8005]);
-            return {state: {panel_brightness: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8005]);
-        },
-    } satisfies Tz.Converter,
-
-    regulator_percentage: {
-        key: ["regulator_percentage"],
-        convertSet: async (entity, key, value) => {
-            const num = Math.round(Number(value));
-            if (Number.isNaN(num) || num < 0 || num > 100) throw new Error("regulator_percentage must be 0-100");
-            await writeEdgeHvac(entity, 0x801d, num, Zcl.DataType.INT16);
-            return {state: {regulator_percentage: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x801d]);
-        },
-    } satisfies Tz.Converter,
-
-    regulator_cycle: {
-        key: ["regulator_cycle"],
-        convertSet: async (entity, key, value) => {
-            const num = Math.round(Number(value));
-            if (Number.isNaN(num) || num < 0 || num > 30) throw new Error("regulator_cycle must be 0-30");
-            await writeEdgeHvac(entity, 0x8007, num, Zcl.DataType.UINT8);
-            return {state: {regulator_cycle: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8007]);
-        },
-    } satisfies Tz.Converter,
-
-    holiday_temp_set: {
-        key: ["holiday_temp_set"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 5 || num > 40) throw new Error("holiday_temp_set must be 5-40");
-            await writeEdgeHvac(entity, 0x8013, Math.round(num * 100), Zcl.DataType.INT16);
-            return {state: {holiday_temp_set: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8013]);
-        },
-    } satisfies Tz.Converter,
-
-    holiday_temp_set_f: {
-        key: ["holiday_temp_set_f"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 41 || num > 104) throw new Error("holiday_temp_set_f must be 41-104");
-            await writeEdgeHvac(entity, 0x801b, Math.round(num * 100), Zcl.DataType.INT16);
-            return {state: {holiday_temp_set_f: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x801b]);
-        },
-    } satisfies Tz.Converter,
-
-    max_heat_temp: {
-        key: ["max_heat_temp"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 15 || num > 35) throw new Error("max_heat_temp must be 15-35");
-            await writeEdgeHvac(entity, 0x8025, Math.round(num * 10), Zcl.DataType.INT16);
-            return {state: {max_heat_temp: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8025]);
-        },
-    } satisfies Tz.Converter,
-
-    max_heat_temp_f: {
-        key: ["max_heat_temp_f"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 59 || num > 95) throw new Error("max_heat_temp_f must be 59-95");
-            await writeEdgeHvac(entity, 0x8026, Math.round(num * 10), Zcl.DataType.INT16);
-            return {state: {max_heat_temp_f: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8026]);
-        },
-    } satisfies Tz.Converter,
-
-    min_cool_temp: {
-        key: ["min_cool_temp"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 10 || num > 30) throw new Error("min_cool_temp must be 10-30");
-            await writeEdgeHvac(entity, 0x8027, Math.round(num * 10), Zcl.DataType.INT16);
-            return {state: {min_cool_temp: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8027]);
-        },
-    } satisfies Tz.Converter,
-
-    min_cool_temp_f: {
-        key: ["min_cool_temp_f"],
-        convertSet: async (entity, key, value) => {
-            const num = Number(value);
-            if (Number.isNaN(num) || num < 50 || num > 86) throw new Error("min_cool_temp_f must be 50-86");
-            await writeEdgeHvac(entity, 0x8028, Math.round(num * 10), Zcl.DataType.INT16);
-            return {state: {min_cool_temp_f: num}};
-        },
-        convertGet: async (entity) => {
-            await entity.read("hvacThermostat", [0x8028]);
         },
     } satisfies Tz.Converter,
 };
-// ─── Namron Zigbee Edge Thermostat END ───────────────────────────────────────
+
+function edgeThermostat(): ModernExtend {
+    const onEvent: OnEvent.Handler = async (event) => {
+        if (event.type === "stop") return;
+        const device = event.data.device;
+        const now = Date.now();
+        if (now - (device.meta["lastTimeSync"] ?? 0) <= 60 * 60 * 1000) return;
+        const endpoint = device.getEndpoint(1);
+        if (!endpoint) return;
+        try {
+            await syncEdgeClock(endpoint);
+            device.meta["lastTimeSync"] = now;
+            device.save();
+        } catch {}
+    };
+
+    return {
+        fromZigbee: [fzEdge.basic, fzEdge.edge],
+        toZigbee: [tzEdge.thermostat_mode, tzEdge.frost, tzEdge.fault, tzEdge.vacation_start, tzEdge.vacation_end, tzEdge.sync_time],
+        exposes: [
+            e.enum("thermostat_mode", ea.ALL, ["manual", "schedule", "regulator"]).withLabel("Thermostat mode"),
+            e.enum("thermostat_mode_extra", ea.ALL, ["eco", "frost", "holiday"]).withLabel("Special mode"),
+            e.binary("frost", ea.STATE_SET, "ON", "OFF").withLabel("Frost Mode"),
+            e.text("vacation_start", ea.ALL).withLabel("Vacation start (YYYY-MM-DD)"),
+            e.text("vacation_end", ea.ALL).withLabel("Vacation end (YYYY-MM-DD)"),
+            e.text("fault", ea.STATE_GET).withLabel("Fault").withDescription("Error shown on the display (ERR1-ERR7), or none."),
+            e.text("clock_last_synced", ea.STATE).withDescription("Local time the device's clock was last set to."),
+            e.enum("sync_time", ea.SET, ["sync"]).withLabel("Sync time"),
+            e.text("firmware_version", ea.STATE).withLabel("Firmware version"),
+            e.text("firmware_date", ea.STATE).withLabel("Firmware date"),
+        ],
+        configure: [
+            async (device, coordinatorEndpoint) => {
+                const endpoint = device.getEndpoint(1);
+                try {
+                    await reporting.bind(endpoint, coordinatorEndpoint, ["genTime", "hvacUserInterfaceCfg"]);
+                } catch {}
+                await safeReadEdge(endpoint, "genBasic", ["swBuildId", "dateCode"]);
+                await safeReadEdge(endpoint, "hvacThermostat", [
+                    "runningMode",
+                    "programingOperMode",
+                    0x8000,
+                    0x8001,
+                    0x8002,
+                    0x8003,
+                    0x8004,
+                    0x8005,
+                    0x8006,
+                    0x8007,
+                    0x8013,
+                    0x801d,
+                    0x801f,
+                    0x8020,
+                    0x8021,
+                    0x800a,
+                    0x800b,
+                    0x8022,
+                    0x8023,
+                    0x8024,
+                    0x8025,
+                    0x8029,
+                ]);
+                await syncEdgeClock(endpoint);
+                await endpoint.write("hvacThermostat", {[0x8029]: {value: edgeScreenOnTimeLookup["always_on"], type: Zcl.DataType.ENUM8}});
+                await endpoint.write("hvacUserInterfaceCfg", {tempDisplayMode: 0});
+                device.powerSource = "Mains (single phase)";
+                device.save();
+            },
+        ],
+        onEvent: [onEvent],
+        isModernExtend: true,
+    };
+}
 export const definitions: DefinitionWithExtend[] = [
     {
         zigbeeModel: ["4566702", "4566703", "4512783", "4512784"],
@@ -1092,234 +900,162 @@ export const definitions: DefinitionWithExtend[] = [
         ota: true,
         extend: [
             edgeThermostatCommands(),
-            m.onOff({powerOnBehavior: false}),
-            m.humidity(),
-            m.electricityMeter({voltage: false, configureReporting: false}),
-        ],
-
-        fromZigbee: [fzEdge.basic, fz.thermostat, fzEdge.edge_custom, fz.hvac_user_interface],
-
-        toZigbee: [
-            tzEdge.system_mode,
-            tz.thermostat_occupied_heating_setpoint,
-            tz.thermostat_occupied_cooling_setpoint,
-            tz.thermostat_local_temperature_calibration,
-            tz.thermostat_temperature_display_mode,
-            tz.thermostat_keypad_lockout,
-            tzEdge.programming_operation_mode,
-            tzEdge.sensor_mode,
-            tzEdge.frost,
-            tzEdge.window_open_check,
-            tzEdge.vacation_mode,
-            tzEdge.vacation_start,
-            tzEdge.vacation_end,
-            tzEdge.auto_time,
-            tzEdge.sync_time,
-            tzEdge.countdown_set,
-            tzEdge.countdown_left,
-            tzEdge.screen_on_time,
-            tzEdge.panel_brightness,
-            tzEdge.regulator_percentage,
-            tzEdge.regulator_cycle,
-            tzEdge.holiday_temp_set,
-            tzEdge.holiday_temp_set_f,
-            tzEdge.max_heat_temp,
-            tzEdge.max_heat_temp_f,
-            tzEdge.min_cool_temp,
-            tzEdge.min_cool_temp_f,
-        ],
-
-        configure: async (device, coordinatorEndpoint) => {
-            // Defensive re-registration - onEvent('start') (used by
-            // edgeThermostatCommands' own registration) only fires at
-            // process startup, so an already-paired device needs this too.
-            device.addCustomCluster("hvacThermostat", {
-                ID: Zcl.Clusters.hvacThermostat.ID,
-                name: "hvacThermostat",
-                attributes: {},
-                commands: {
-                    setProgram: {ID: 0x07, name: "setProgram", parameters: [{name: "runMode", type: Zcl.DataType.BOOLEAN}]},
-                    setEco: {ID: 0x08, name: "setEco", parameters: [{name: "ecoMode", type: Zcl.DataType.BOOLEAN}]},
+            m.thermostat({
+                localTemperature: {configure: {reporting: {min: 10, max: 300, change: 10}}},
+                localTemperatureCalibration: {values: {min: -5, max: 5, step: 0.5}},
+                setpoints: {
+                    values: {occupiedHeatingSetpoint: {min: 5, max: 35, step: 0.5}},
+                    configure: {reporting: {min: 10, max: 300, change: 50}},
                 },
-                commandsResponse: {},
-            });
-
-            const endpoint = device.getEndpoint(1);
-
-            // Bind clusters individually - this firmware doesn't support
-            // genOta binding, and one failing bind must never block the rest.
-            for (const cluster of [
-                "genOnOff",
-                "genTime",
-                "hvacThermostat",
-                "hvacUserInterfaceCfg",
-                "msRelativeHumidity",
-                "seMetering",
-                "haElectricalMeasurement",
-            ]) {
-                try {
-                    await endpoint.bind(cluster, coordinatorEndpoint);
-                } catch (_) {}
-            }
-
-            try {
-                await reporting.thermostatTemperature(endpoint, {min: 10, max: 300, change: 10});
-            } catch (_) {}
-            try {
-                await reporting.thermostatOccupiedHeatingSetpoint(endpoint, {min: 10, max: 300, change: 50});
-            } catch (_) {}
-            try {
-                await reporting.thermostatOccupiedCoolingSetpoint(endpoint, {min: 10, max: 300, change: 50});
-            } catch (_) {}
-            try {
-                await reporting.humidity(endpoint, {min: 10, max: 300, change: 100});
-            } catch (_) {}
-
-            await safeReadEdge(endpoint, "genBasic", ["swBuildId", "dateCode"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["localTemp"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["occupiedHeatingSetpoint"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["occupiedCoolingSetpoint"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["systemMode"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["runningState"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["localTemperatureCalibration"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["pIHeatingDemand"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["programingOperMode"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["absMinHeatSetpointLimit"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["absMaxHeatSetpointLimit"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["absMinCoolSetpointLimit"]);
-            await safeReadEdge(endpoint, "hvacThermostat", ["absMaxCoolSetpointLimit"]);
-            await safeReadEdge(
-                endpoint,
-                "hvacThermostat",
-                [
-                    0x8000, 0x8001, 0x8002, 0x8004, 0x8005, 0x8006, 0x8007, 0x800a, 0x800b, 0x800c, 0x800d, 0x800e, 0x800f, 0x8010, 0x8011, 0x8012,
-                    0x8013, 0x801b, 0x801d, 0x801f, 0x8020, 0x8021, 0x8022, 0x8023, 0x8024, 0x8025, 0x8026, 0x8027, 0x8028, 0x8029,
-                ],
-            );
-            await safeReadEdge(endpoint, "hvacUserInterfaceCfg", ["keypadLockout", "tempDisplayMode"]);
-            await safeReadEdge(endpoint, "seMetering", ["currentSummDelivered", "divisor", "multiplier"]);
-            await safeReadEdge(endpoint, "haElectricalMeasurement", ["activePower", "rmsCurrent", "acPowerMultiplier", "acPowerDivisor"]);
-
-            device.powerSource = "Mains (single phase)";
-            device.save();
-        },
-
-        exposes: [
-            e
-                .climate()
-                .withLocalTemperature()
-                .withSetpoint("occupied_heating_setpoint", 5, 35, 0.5)
-                .withSystemMode(["off", "heat", "cool"])
-                .withRunningState(["idle", "heat", "cool"])
-                .withLocalTemperatureCalibration(-3, 3, 0.1)
-                .withPiHeatingDemand(),
-            // Kept separate from climate() (not chained via withSetpoint()):
-            // exposing both heating and cooling setpoints on the same
-            // climate entity makes Home Assistant, and through it Google
-            // Home, treat the device as a dual-setpoint range thermostat and
-            // enforce "lower setpoint <= upper setpoint" - a rule that only
-            // makes sense for an actual auto/range mode, not for a device
-            // that is always in either heat or cool, never both.
-            e
-                .numeric("occupied_cooling_setpoint", ea.ALL)
-                .withUnit("°C")
-                .withValueMin(10)
-                .withValueMax(40)
-                .withValueStep(0.5)
-                .withDescription("Cooling setpoint."),
-            e
-                .enum("programming_operation_mode", ea.ALL, ["setpoint", "schedule", "eco"])
-                .withDescription('Run mode. "setpoint" = manual, "schedule" = follow the weekly program, "eco" = ECO mode.'),
-            e
-                .enum("thermostat_mode", ea.STATE, ["manual", "schedule", "eco", "regulator", "frost", "holiday", "countdown"])
-                .withDescription("Convenience summary of which special mode is currently active (derived from the other attributes, read-only)."),
-            e
-                .enum("sensor_mode", ea.ALL, ["air", "floor", "air_floor", "external", "external_floor", "floor_percent", "regulator"])
-                .withDescription('Which sensor(s) control heating, or "regulator" for plain duty-cycle % control instead of a thermostat.'),
-            e
-                .numeric("regulator_percentage", ea.ALL)
-                .withUnit("%")
-                .withValueMin(0)
-                .withValueMax(100)
-                .withDescription('Output duty cycle when sensor_mode is "regulator".'),
-            e.numeric("regulator_cycle", ea.ALL).withUnit("min").withValueMin(0).withValueMax(30).withDescription("Regulator cycle length."),
-            e.binary("frost", ea.ALL, "ON", "OFF").withDescription('Frost protection. Only usable while system_mode is "heat".'),
-            e.binary("window_open_check", ea.ALL, "ON", "OFF").withDescription("Open-window detection (auto pause heating)."),
-            e.enum("window_state", ea.STATE, ["open", "closed"]).withDescription("Open-window detection result."),
-            e.binary("keypad_lockout", ea.ALL, "LOCK", "UNLOCK").withDescription("Physical button lock on the device."),
-            e.enum("temperature_display_mode", ea.ALL, ["celsius", "fahrenheit"]).withDescription("Unit shown on the device's own screen."),
-            e.numeric("panel_brightness", ea.ALL).withUnit("%").withValueMin(1).withValueMax(100).withDescription("LCD backlight brightness."),
-            e.enum("screen_on_time", ea.ALL, ["always_on", "10s", "30s", "60s"]).withDescription("How long the backlight stays on after a touch."),
-            e
-                .numeric("countdown_set", ea.ALL)
-                .withUnit("min")
-                .withValueMin(0)
-                .withValueMax(120)
-                .withValueStep(5)
-                .withDescription("Countdown timer; heating stops when it reaches 0. 0 = cancelled. Not usable in cooling mode."),
-            e.numeric("countdown_left", ea.STATE_GET).withUnit("min").withDescription("Time remaining on the countdown timer."),
-            e.binary("vacation_mode", ea.ALL, "ON", "OFF").withDescription("Holds holiday_temp_set until vacation_end."),
-            e.text("vacation_start", ea.ALL).withDescription("Vacation start date, format YYYY-MM-DD."),
-            e.text("vacation_end", ea.ALL).withDescription("Vacation end date, format YYYY-MM-DD."),
-            e
-                .numeric("holiday_temp_set", ea.ALL)
-                .withUnit("°C")
-                .withValueMin(5)
-                .withValueMax(40)
-                .withDescription("Target temperature while on vacation."),
-            e
-                .numeric("holiday_temp_set_f", ea.ALL)
-                .withUnit("°F")
-                .withValueMin(41)
-                .withValueMax(104)
-                .withDescription("Target temperature while on vacation (°F)."),
-            e
-                .numeric("max_heat_temp", ea.ALL)
-                .withUnit("°C")
-                .withValueMin(15)
-                .withValueMax(35)
-                .withDescription("Upper limit for the heating setpoint."),
-            e
-                .numeric("max_heat_temp_f", ea.ALL)
-                .withUnit("°F")
-                .withValueMin(59)
-                .withValueMax(95)
-                .withDescription("Upper limit for the heating setpoint (°F)."),
-            e
-                .numeric("min_cool_temp", ea.ALL)
-                .withUnit("°C")
-                .withValueMin(10)
-                .withValueMax(30)
-                .withDescription("Lower limit for the cooling setpoint."),
-            e
-                .numeric("min_cool_temp_f", ea.ALL)
-                .withUnit("°F")
-                .withValueMin(50)
-                .withValueMax(86)
-                .withDescription("Lower limit for the cooling setpoint (°F)."),
-            e.binary("auto_time", ea.ALL, "ON", "OFF").withDescription("Let the device auto-sync its clock from the coordinator."),
-            e.enum("sync_time", ea.SET, ["sync"]).withDescription('Write "sync" to push the current time to the device now.'),
-            e.text("clock_last_synced", ea.STATE).withDescription("Local time the device's clock was last set to."),
-            e.text("fault", ea.STATE).withDescription('Active fault codes reported by the device, or "none".'),
-            e.text("firmware_version", ea.STATE).withDescription("Reported software build ID."),
-            e.text("firmware_date", ea.STATE).withDescription("Reported firmware date code."),
-            e.numeric("min_heat_setpoint_limit", ea.STATE_GET).withUnit("°C"),
-            e.numeric("max_heat_setpoint_limit", ea.STATE_GET).withUnit("°C"),
-            e.numeric("min_cool_setpoint_limit", ea.STATE_GET).withUnit("°C"),
-            e.numeric("max_cool_setpoint_limit", ea.STATE_GET).withUnit("°C"),
-            e.numeric("min_heat_setpoint_limit_f", ea.STATE_GET).withUnit("°F"),
-            e.numeric("max_heat_setpoint_limit_f", ea.STATE_GET).withUnit("°F"),
-            e.numeric("min_cool_setpoint_limit_f", ea.STATE_GET).withUnit("°F"),
-            e.numeric("max_cool_setpoint_limit_f", ea.STATE_GET).withUnit("°F"),
-            e
-                .numeric("occupied_heating_setpoint_f", ea.STATE_GET)
-                .withUnit("°F")
-                .withDescription("Device's own Fahrenheit-mode heating setpoint mirror."),
-            e
-                .numeric("occupied_cooling_setpoint_f", ea.STATE_GET)
-                .withUnit("°F")
-                .withDescription("Device's own Fahrenheit-mode cooling setpoint mirror."),
-            e.numeric("local_temperature_f", ea.STATE_GET).withUnit("°F").withDescription("Device's own Fahrenheit-mode temperature mirror."),
+                systemMode: {values: ["off", "heat"], configure: {reporting: false}},
+                runningState: {values: ["idle", "heat"], configure: {reporting: false}},
+            }),
+            m.humidity(),
+            m.electricityMeter({voltage: false}),
+            m.enumLookup({
+                name: "temperature_display_mode",
+                cluster: "hvacUserInterfaceCfg",
+                attribute: "tempDisplayMode",
+                lookup: {celsius: 0, fahrenheit: 1},
+                description: "Unit shown on the device's own screen.",
+                label: "Temperature unit",
+            }),
+            m.binary({
+                name: "keypad_lockout",
+                cluster: "hvacUserInterfaceCfg",
+                attribute: "keypadLockout",
+                valueOn: ["lock", 1],
+                valueOff: ["unlock", 0],
+                description: "Physical button lock on the device.",
+                label: "Child Lock",
+            }),
+            m.enumLookup({
+                name: "sensor_mode",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8004, type: Zcl.DataType.ENUM8},
+                lookup: edgeSensorModeLookup,
+                description: 'Sensor the thermostat regulates on. "regulator" is plain duty-cycle control, also set via thermostat_mode.',
+                label: "Sensor mode",
+            }),
+            m.enumLookup({
+                name: "week_program",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8003, type: Zcl.DataType.ENUM8},
+                lookup: edgeWeekProgramLookup,
+                description: "Which days use the work-day schedule. Read-only; change it on the panel.",
+                access: "STATE_GET",
+                label: "Week program",
+            }),
+            m.enumLookup({
+                name: "window_state",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8002, type: Zcl.DataType.BOOLEAN},
+                lookup: {closed: 0, open: 1},
+                description: "Open-window detection result.",
+                access: "STATE",
+                label: "Window state",
+            }),
+            m.enumLookup({
+                name: "screen_on_time",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8029, type: Zcl.DataType.ENUM8},
+                lookup: edgeScreenOnTimeLookup,
+                description: "How long the backlight stays on after a touch.",
+            }),
+            m.binary({
+                name: "window_open_check",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8000, type: Zcl.DataType.BOOLEAN},
+                valueOn: ["ON", 1],
+                valueOff: ["OFF", 0],
+                description: "Open-window detection (auto pause heating).",
+            }),
+            m.binary({
+                name: "auto_time",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8022, type: Zcl.DataType.BOOLEAN},
+                valueOn: ["ON", 1],
+                valueOff: ["OFF", 0],
+                description: "Let the device auto-sync its clock from the coordinator.",
+            }),
+            m.binary({
+                name: "vacation_mode",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x801f, type: Zcl.DataType.BOOLEAN},
+                valueOn: ["ON", 1],
+                valueOff: ["OFF", 0],
+                description: "Vacation mode active.",
+                access: "STATE_GET",
+                label: "Vacation active",
+            }),
+            m.numeric({
+                name: "regulator_percentage",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x801d, type: Zcl.DataType.INT16},
+                description: 'Output duty cycle when sensor_mode is "regulator".',
+                unit: "%",
+                valueMin: 0,
+                valueMax: 100,
+                valueStep: 5,
+            }),
+            m.numeric({
+                name: "regulator_cycle",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8007, type: Zcl.DataType.UINT8},
+                description: "Regulator cycle length. 0 means the regulator is inactive.",
+                unit: "min",
+                valueMin: 0,
+                valueMax: 30,
+            }),
+            m.numeric({
+                name: "max_heat_temp",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8025, type: Zcl.DataType.INT16},
+                description: "Upper limit for the heating setpoint.",
+                unit: "°C",
+                valueMin: 15,
+                valueMax: 35,
+                valueStep: 0.5,
+                scale: 10,
+            }),
+            m.numeric({
+                name: "holiday_temp_set",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8013, type: Zcl.DataType.INT16},
+                description: "Target temperature while on vacation.",
+                unit: "°C",
+                valueMin: 5,
+                valueMax: 35,
+                valueStep: 0.5,
+                scale: 100,
+            }),
+            m.numeric({
+                name: "panel_brightness",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8005, type: Zcl.DataType.UINT8},
+                description: "LCD backlight brightness.",
+                valueMin: 0,
+                valueMax: 100,
+            }),
+            m.numeric({
+                name: "boost_time_set",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8023, type: Zcl.DataType.ENUM8},
+                description: "Set hours for boost heating. Setting a value > 0 activates boost mode immediately. Set to 0 to stop boost.",
+                unit: "h",
+                valueMin: 0,
+                valueMax: 24,
+            }),
+            m.numeric({
+                name: "boost_time_remaining",
+                cluster: "hvacThermostat",
+                attribute: {ID: 0x8024, type: Zcl.DataType.UINT32},
+                description: "Boost time remaining.",
+                unit: "min",
+                access: "STATE_GET",
+                label: "Boost time remaining",
+            }),
+            edgeThermostat(),
         ],
     },
     {
